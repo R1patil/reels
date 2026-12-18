@@ -84,10 +84,43 @@ def parse_ai_json_response(raw_text: str) -> List[Dict[str, Any]]:
     except json.JSONDecodeError:
         return []
 
+def _call_gemini_generate(api_key: str, payload: Dict[str, Any], timeout: int = 120) -> Dict[str, Any]:
+    """Shared Gemini REST generateContent helper with model fallback."""
+    api_key = (api_key or "").strip()
+    if not api_key:
+        return {"success": False, "error": "Gemini API key is missing."}
+
+    headers = {"Content-Type": "application/json"}
+    models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
+    last_error = ""
+
+    for model_name in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+            if resp.status_code == 200:
+                res_json = resp.json()
+                candidates = res_json.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    raw_text = parts[0].get("text", "") if parts else ""
+                    reels = parse_ai_json_response(raw_text)
+                    return {
+                        "success": True,
+                        "reels": reels,
+                        "raw_response": raw_text
+                    }
+            else:
+                last_error = f"{model_name}: {resp.status_code} - {resp.text}"
+        except Exception as e:
+            last_error = f"{model_name}: {str(e)}"
+
+    return {"success": False, "error": f"Gemini API Error: {last_error}"}
+
+
 def analyze_with_gemini(api_key: str, formatted_transcript: str, channel_goal: str, duration_pref: str = "30-60 seconds") -> Dict[str, Any]:
     """Analyzes transcript using Google Gemini REST API (100% Free tier)."""
     try:
-        api_key = api_key.strip()
         system_instruction_text = get_system_prompt(channel_goal, duration_pref)
         user_prompt = f"""Here is the video transcript with timestamps across the entire video:
 ---
@@ -114,41 +147,49 @@ Return strictly the JSON array."""
                 "responseMimeType": "application/json"
             }
         }
-        
-        headers = {"Content-Type": "application/json"}
-        
-        models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-latest"]
-        last_error = ""
-        
-        for model_name in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-            try:
-                resp = requests.post(url, json=payload, headers=headers, timeout=90)
-                if resp.status_code == 200:
-                    res_json = resp.json()
-                    candidates = res_json.get("candidates", [])
-                    if candidates:
-                        parts = candidates[0].get("content", {}).get("parts", [])
-                        raw_text = parts[0].get("text", "") if parts else ""
-                        reels = parse_ai_json_response(raw_text)
-                        return {
-                            "success": True,
-                            "reels": reels,
-                            "raw_response": raw_text
-                        }
-                else:
-                    last_error = f"{model_name}: {resp.status_code} - {resp.text}"
-            except Exception as e:
-                last_error = f"{model_name}: {str(e)}"
-                
-        return {
-            "success": False,
-            "error": f"Gemini API Error: {last_error}"
-        }
+        return _call_gemini_generate(api_key, payload, timeout=90)
     except Exception as e:
         return {
             "success": False,
             "error": f"Gemini API Error: {str(e)}"
+        }
+
+
+def analyze_youtube_url_with_gemini(api_key: str, video_id: str, channel_goal: str, duration_pref: str = "30-60 seconds") -> Dict[str, Any]:
+    """Analyzes a public YouTube video directly via Gemini fileData.fileUri (bypasses server IP transcript blocks)."""
+    try:
+        system_instruction_text = get_system_prompt(channel_goal, duration_pref)
+        yt_watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        user_prompt = (
+            f"Analyze this YouTube video across its ENTIRE duration (beginning, middle, and end). "
+            f"Extract 4 to 8 high-potential viral reels aligned with channel goal: '{channel_goal}'. "
+            f"Target clip duration: {duration_pref}. "
+            f"Provide accurate MM:SS or HH:MM:SS timestamps for each clip and return strictly the JSON array."
+        )
+
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"fileData": {"fileUri": yt_watch_url}},
+                        {"text": user_prompt}
+                    ]
+                }
+            ],
+            "systemInstruction": {
+                "parts": [{"text": system_instruction_text}]
+            },
+            "generationConfig": {
+                "temperature": 0.7,
+                "responseMimeType": "application/json"
+            }
+        }
+        return _call_gemini_generate(api_key, payload, timeout=150)
+    except Exception as e:
+        return {
+            "success": False,
+            "error": f"Gemini Direct Video Error: {str(e)}"
         }
 
 def analyze_with_claude(api_key: str, formatted_transcript: str, channel_goal: str, duration_pref: str = "30-60 seconds") -> Dict[str, Any]:

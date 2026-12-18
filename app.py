@@ -5,6 +5,7 @@ from transcript_service import extract_video_id, get_youtube_transcript, timesta
 from ai_service import (
     generate_claude_prompt,
     analyze_with_gemini,
+    analyze_youtube_url_with_gemini,
     analyze_with_claude,
     parse_ai_json_response
 )
@@ -456,12 +457,17 @@ video_id = None
 if input_mode == "🔗 YouTube Video URL":
     yt_url = st.text_input(
         "Enter YouTube Video URL:",
-        value="https://www.youtube.com/watch?v=Qe7qERb9z9I",
-        placeholder="https://www.youtube.com/watch?v=..."
+        value="",
+        placeholder="Paste any YouTube URL (e.g. https://youtu.be/...)",
+        key="yt_url_input"
     )
     if yt_url:
         video_id = extract_video_id(yt_url)
         video_url_for_clipping = yt_url
+        if video_id != st.session_state.get("active_input_vid"):
+            st.session_state["active_input_vid"] = video_id
+            st.session_state["reels"] = []
+            st.session_state["generated_clips"] = {}
         if video_id:
             st.video(f"https://www.youtube.com/watch?v={video_id}")
         else:
@@ -545,25 +551,36 @@ if analyze_btn and can_extract:
         st.error(usage["error"])
         st.stop()
             
-    # 2. Extract Transcript
+    st.session_state["reels"] = []
+    st.session_state["generated_clips"] = {}
+
+    # 2. Extract Transcript (with Gemini direct YouTube URL fallback if cloud IP is blocked)
+    direct_gemini_mode = False
     if input_mode == "🔗 YouTube Video URL":
         if not video_id:
             st.error("Please enter a valid YouTube URL.")
             st.stop()
             
         with st.spinner("Extracting full transcript across entire video length from YouTube..."):
-            res_transcript = get_youtube_transcript(video_id)
-            if not res_transcript["success"]:
+            res_transcript = get_youtube_transcript(
+                video_id,
+                custom_cookie_path=st.session_state.get("custom_cookie_path")
+            )
+            if res_transcript["success"]:
+                formatted_transcript = res_transcript["formatted_text"]
+                dur_str = res_transcript.get("total_duration_str", "Full video")
+                lines_cnt = len(formatted_transcript.splitlines())
+                with open("transcript.txt", "w", encoding="utf-8") as f:
+                    f.write(formatted_transcript)
+                st.toast(f"Extracted transcript: {dur_str} ({lines_cnt} timestamps)!", icon="🎬")
+            elif gemini_key and ai_choice == "Google Gemini (Included / Free)":
+                direct_gemini_mode = True
+                st.info("YouTube blocked server captions on this cloud IP — analyzing the YouTube video directly via Gemini AI...")
+            else:
                 st.error(f"❌ {res_transcript['error']}")
                 st.stop()
-            formatted_transcript = res_transcript["formatted_text"]
-            dur_str = res_transcript.get("total_duration_str", "Full video")
-            lines_cnt = len(formatted_transcript.splitlines())
-            with open("transcript.txt", "w", encoding="utf-8") as f:
-                f.write(formatted_transcript)
-            st.toast(f"Extracted transcript: {dur_str} ({lines_cnt} timestamps)!", icon="🎬")
 
-    if not formatted_transcript.strip():
+    if not direct_gemini_mode and not formatted_transcript.strip():
         st.error("Please enter a YouTube URL or provide a transcript file.")
         st.stop()
 
@@ -573,7 +590,10 @@ if analyze_btn and can_extract:
 
     # 3. AI Analysis
     with st.spinner("🤖 AI scanning full video timeline for high-retention viral hooks & TAM..."):
-        res = analyze_with_gemini(gemini_key, formatted_transcript, channel_goal, duration_pref)
+        if direct_gemini_mode:
+            res = analyze_youtube_url_with_gemini(gemini_key, video_id, channel_goal, duration_pref)
+        else:
+            res = analyze_with_gemini(gemini_key, formatted_transcript, channel_goal, duration_pref)
         if not res.get("success"):
             st.error(res.get("error"))
             st.stop()
