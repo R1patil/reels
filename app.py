@@ -383,8 +383,11 @@ with st.sidebar:
     )
     
     gemini_key = ""
-    if hasattr(st, "secrets") and "GEMINI_API_KEY" in st.secrets:
-        gemini_key = st.secrets["GEMINI_API_KEY"]
+    try:
+        if hasattr(st, "secrets") and "GEMINI_API_KEY" in st.secrets:
+            gemini_key = st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        pass
     if not gemini_key:
         gemini_key = os.environ.get("GEMINI_API_KEY", "") or cfg.get("gemini_api_key", "")
 
@@ -410,6 +413,34 @@ with st.sidebar:
             st.success("✓ Connected to Supabase Cloud")
         else:
             st.info("Using local database (`saas_database.db`)")
+
+    # Cloud Video Clipping Options (Cookies / Local Source MP4 fallback)
+    with st.expander("🎬 Video Clipping Options"):
+        cookie_upload = st.file_uploader(
+            "YouTube cookies.txt (if YouTube blocks cloud download):",
+            type=["txt"],
+            key="yt_cookie_upload",
+        )
+        if cookie_upload is not None:
+            os.makedirs("downloads_cache", exist_ok=True)
+            c_path = os.path.join("downloads_cache", "user_cookies.txt")
+            with open(c_path, "wb") as cf:
+                cf.write(cookie_upload.getbuffer())
+            st.session_state["custom_cookie_path"] = c_path
+            st.success("✓ Cookies loaded")
+
+        mp4_upload = st.file_uploader(
+            "Or Upload Source Video (.mp4/.mov) for instant HD clipping:",
+            type=["mp4", "mov", "mkv", "webm"],
+            key="local_mp4_upload",
+        )
+        if mp4_upload is not None:
+            os.makedirs("downloads_cache", exist_ok=True)
+            m_path = os.path.join("downloads_cache", f"uploaded_{mp4_upload.name}")
+            with open(m_path, "wb") as mf:
+                mf.write(mp4_upload.getbuffer())
+            st.session_state["local_video_path"] = m_path
+            st.success("✓ Source video ready for HD clipping")
 
 # Main Screen Inputs
 input_mode = st.radio(
@@ -547,6 +578,7 @@ if analyze_btn and can_extract:
             st.error(res.get("error"))
             st.stop()
         st.session_state["reels"] = res.get("reels", [])
+        st.session_state["generated_clips"] = {}
         st.success(f"🎉 Found {len(st.session_state['reels'])} High-Virality Reel Candidates across the video!")
         st.rerun()
 
@@ -558,6 +590,10 @@ if "reels" in st.session_state and st.session_state["reels"]:
     current_url = st.session_state.get("video_url_for_clipping")
     active_vid = st.session_state.get("video_id")
     is_pro = current_user.get("subscription_tier") == "pro" if current_user else False
+    custom_cookie_path = st.session_state.get("custom_cookie_path")
+    local_video_path = st.session_state.get("local_video_path")
+    if "generated_clips" not in st.session_state:
+        st.session_state["generated_clips"] = {}
     
     for i, reel in enumerate(reels, 1):
         with st.container():
@@ -609,29 +645,34 @@ if "reels" in st.session_state and st.session_state["reels"]:
                     key=f"dl_btn_{i}"
                 )
             with col_b:
-                if current_url:
+                if current_url or local_video_path:
                     if is_pro:
                         if st.button(f"✂️ Cut & Download HD Clip #{i} (.mp4)", key=f"clip_btn_{i}"):
                             with st.spinner(f"Cutting HD clip #{i} from {start_str} to {end_str}..."):
                                 clip_res = cut_clip_with_ytdlp(
-                                    current_url,
+                                    current_url or "",
                                     start_str,
                                     end_str,
-                                    f"reel_{i}_{reel.get('suggested_title', 'clip').replace(' ', '_')[:20]}.mp4"
+                                    f"reel_{i}_{reel.get('suggested_title', 'clip').replace(' ', '_')[:20]}.mp4",
+                                    custom_cookie_path=custom_cookie_path,
+                                    local_source_path=local_video_path,
                                 )
                                 if clip_res["success"]:
-                                    st.success(f"✓ HD Clip created: {clip_res['file_path']}")
-                                    if os.path.exists(clip_res["file_path"]):
-                                        with open(clip_res["file_path"], "rb") as vf:
-                                            st.download_button(
-                                                "📥 Click here to save HD MP4 to your PC",
-                                                data=vf.read(),
-                                                file_name=os.path.basename(clip_res["file_path"]),
-                                                mime="video/mp4",
-                                                key=f"mp4_dl_{i}"
-                                            )
+                                    st.session_state["generated_clips"][str(i)] = clip_res["file_path"]
                                 else:
                                     st.error(clip_res.get("error"))
+
+                        ready_clip_path = st.session_state["generated_clips"].get(str(i))
+                        if ready_clip_path and os.path.exists(ready_clip_path):
+                            st.success(f"✓ HD Clip ready ({os.path.basename(ready_clip_path)})")
+                            with open(ready_clip_path, "rb") as vf:
+                                st.download_button(
+                                    f"📥 Click here to save HD MP4 #{i} to your PC",
+                                    data=vf.read(),
+                                    file_name=os.path.basename(ready_clip_path),
+                                    mime="video/mp4",
+                                    key=f"mp4_dl_{i}"
+                                )
                     else:
                         st.button(f"🔒 Cut & Download HD Clip #{i} (Pro Feature)", key=f"locked_clip_{i}", disabled=True, help="Upgrade to Creator Pro to unlock HD clip downloads!")
 
