@@ -91,8 +91,9 @@ def _call_gemini_generate(api_key: str, payload: Dict[str, Any], timeout: int = 
         return {"success": False, "error": "Gemini API key is missing."}
 
     headers = {"Content-Type": "application/json"}
-    models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
-    last_error = ""
+    models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-latest", "gemini-2.5-flash"]
+    errors: List[str] = []
+    primary_non_404_error = ""
 
     for model_name in models_to_try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
@@ -105,17 +106,31 @@ def _call_gemini_generate(api_key: str, payload: Dict[str, Any], timeout: int = 
                     parts = candidates[0].get("content", {}).get("parts", [])
                     raw_text = parts[0].get("text", "") if parts else ""
                     reels = parse_ai_json_response(raw_text)
-                    return {
-                        "success": True,
-                        "reels": reels,
-                        "raw_response": raw_text
-                    }
+                    if reels:
+                        return {
+                            "success": True,
+                            "reels": reels,
+                            "raw_response": raw_text
+                        }
+                    err_msg = f"{model_name}: Model returned empty or non-JSON response."
+                else:
+                    err_msg = f"{model_name}: No candidates returned ({resp.text[:200]})."
+                errors.append(err_msg)
+                if not primary_non_404_error:
+                    primary_non_404_error = err_msg
             else:
-                last_error = f"{model_name}: {resp.status_code} - {resp.text}"
+                err_msg = f"{model_name}: {resp.status_code} - {resp.text}"
+                errors.append(err_msg)
+                if resp.status_code != 404 and not primary_non_404_error:
+                    primary_non_404_error = err_msg
         except Exception as e:
-            last_error = f"{model_name}: {str(e)}"
+            err_msg = f"{model_name}: {str(e)}"
+            errors.append(err_msg)
+            if not primary_non_404_error:
+                primary_non_404_error = err_msg
 
-    return {"success": False, "error": f"Gemini API Error: {last_error}"}
+    best_err = primary_non_404_error or (errors[0] if errors else "Unknown Gemini error")
+    return {"success": False, "error": f"Gemini API Error: {best_err}"}
 
 
 def analyze_with_gemini(api_key: str, formatted_transcript: str, channel_goal: str, duration_pref: str = "30-60 seconds") -> Dict[str, Any]:
@@ -167,25 +182,45 @@ def analyze_youtube_url_with_gemini(api_key: str, video_id: str, channel_goal: s
             f"Provide accurate MM:SS or HH:MM:SS timestamps for each clip and return strictly the JSON array."
         )
 
-        payload = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"fileData": {"fileUri": yt_watch_url}},
-                        {"text": user_prompt}
-                    ]
+        def _make_video_payload(metadata: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+            video_part: Dict[str, Any] = {
+                "fileData": {
+                    "mimeType": "video/mp4",
+                    "fileUri": yt_watch_url
                 }
-            ],
-            "systemInstruction": {
-                "parts": [{"text": system_instruction_text}]
-            },
-            "generationConfig": {
-                "temperature": 0.7,
-                "responseMimeType": "application/json"
             }
-        }
-        return _call_gemini_generate(api_key, payload, timeout=150)
+            if metadata:
+                video_part["videoMetadata"] = metadata
+            return {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            video_part,
+                            {"text": user_prompt}
+                        ]
+                    }
+                ],
+                "systemInstruction": {
+                    "parts": [{"text": system_instruction_text}]
+                },
+                "generationConfig": {
+                    "temperature": 0.7,
+                    "responseMimeType": "application/json",
+                    "mediaResolution": "MEDIA_RESOLUTION_LOW"
+                }
+            }
+
+        res = _call_gemini_generate(api_key, _make_video_payload(), timeout=150)
+        if not res.get("success"):
+            err_l = res.get("error", "").lower()
+            if any(k in err_l for k in ("token", "3600", "3,600", "exceeds", "too large", "limit", "mediaresolution")):
+                res = _call_gemini_generate(
+                    api_key,
+                    _make_video_payload({"startOffset": "0s", "endOffset": "3000s"}),
+                    timeout=150,
+                )
+        return res
     except Exception as e:
         return {
             "success": False,
